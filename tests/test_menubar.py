@@ -1574,3 +1574,110 @@ class TestReauthAlwaysAvailable:
         # Claude Code owns the live credential; it prompts for itself.
         assert menubar.reauth_menu_title({"five_hour": {"pct": 10.0}}, True) is None
         assert menubar.reauth_menu_title(menubar.USAGE_TOKEN_EXPIRED, True) is None
+
+
+# --- rebuild_menu must release rumps' callback registry -----------------------
+# rumps registers EVERY MenuItem (even callback=None) in the class-level dict
+# NSApp._ns_to_py_and_callback and Menu.clear() never unregisters it, so each
+# rebuild_menu (~80 items, every ~30s under rolling refresh) leaked its items,
+# their submenus and closures for the life of the process — 2.4M NSMenuItems /
+# ~3.8 GB after 10 days of uptime.
+
+
+class _FakeMenu(dict):
+    """Stand-in for a rumps Menu/MenuItem: a dict of children + its NS handle."""
+
+    def __init__(self, ns=None):
+        super().__init__()
+        self._menuitem = ns
+
+
+class _FakeSeparator:
+    """rumps.SeparatorMenuItem: an NS handle, no children, never registered."""
+
+    def __init__(self, ns):
+        self._menuitem = ns
+
+
+class TestReleaseMenuItems:
+    def _menu_with_submenu(self, registry):
+        root = _FakeMenu()
+        for i in range(3):
+            item = _FakeMenu(ns=f"row-{i}")
+            registry[item._menuitem] = (item, None)
+            root[f"row-{i}"] = item
+        root["sep"] = _FakeSeparator("sep-ns")
+        settings = _FakeMenu(ns="settings")
+        registry["settings"] = (settings, None)
+        for j in range(2):
+            choice = _FakeMenu(ns=f"choice-{j}")
+            registry[choice._menuitem] = (choice, None)
+            settings[f"choice-{j}"] = choice
+        root["Settings"] = settings
+        return root
+
+    def test_drops_every_item_under_the_menu_including_submenus(self):
+        registry = {}
+        root = self._menu_with_submenu(registry)
+        menubar._release_menu_items(root, registry)
+        assert registry == {}
+
+    def test_leaves_entries_outside_the_menu_alone(self):
+        registry = {"elsewhere": (object(), None)}
+        root = self._menu_with_submenu(registry)
+        menubar._release_menu_items(root, registry)
+        assert list(registry) == ["elsewhere"]
+
+    def test_registry_stays_flat_across_rebuilds(self):
+        # The leak itself: N rebuilds must not grow the registry.
+        registry = {}
+        root = _FakeMenu()
+        for _ in range(50):
+            menubar._release_menu_items(root, registry)
+            root.clear()
+            for i in range(5):
+                item = _FakeMenu(ns=object())
+                registry[item._menuitem] = (item, None)
+                root[f"row-{i}"] = item
+        assert len(registry) == 5
+
+    def test_missing_registry_is_a_no_op(self):
+        # A future rumps without the private dict must never break the menu.
+        menubar._release_menu_items(self._menu_with_submenu({}), None)
+
+
+class TestRumpsCallbackRegistry:
+    def test_finds_the_private_registry(self):
+        registry = {}
+        fake = types.SimpleNamespace(
+            rumps=types.SimpleNamespace(
+                NSApp=types.SimpleNamespace(_ns_to_py_and_callback=registry)
+            )
+        )
+        assert menubar._rumps_callback_registry(fake) is registry
+
+    def test_absent_registry_is_none(self):
+        assert menubar._rumps_callback_registry(types.ModuleType("rumps")) is None
+
+
+def test_rebuild_menu_releases_items_before_clearing():
+    # rebuild_menu is rumps glue (never executed in CI), so guard the call
+    # order structurally: release must run before self.menu.clear().
+    fn = _find_function(_menubar_source_tree(), "rebuild_menu")
+    release_lines = [
+        n.lineno
+        for n in _ast.walk(fn)
+        if isinstance(n, _ast.Call)
+        and isinstance(n.func, _ast.Name)
+        and n.func.id == "_release_menu_items"
+    ]
+    clear_lines = [
+        n.lineno
+        for n in _ast.walk(fn)
+        if isinstance(n, _ast.Call)
+        and isinstance(n.func, _ast.Attribute)
+        and n.func.attr == "clear"
+    ]
+    assert release_lines, "rebuild_menu never releases rumps' callback registry"
+    assert clear_lines
+    assert min(release_lines) < min(clear_lines)

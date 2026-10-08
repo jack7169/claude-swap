@@ -1621,6 +1621,38 @@ def _apply_live_rows(app, now: float) -> None:
                 reauth_item.title = reauth_title
 
 
+def _rumps_callback_registry(rumps_mod) -> dict | None:
+    """rumps' private ``NSApp._ns_to_py_and_callback`` dict, or None if absent.
+
+    Looked up defensively: it is a rumps implementation detail, and a future
+    rumps that drops or renames it must never break the menu.
+    """
+    ns_app = getattr(getattr(rumps_mod, "rumps", None), "NSApp", None)
+    registry = getattr(ns_app, "_ns_to_py_and_callback", None)
+    return registry if isinstance(registry, dict) else None
+
+
+def _release_menu_items(menu, registry: dict | None) -> None:
+    """Unregister every item under ``menu`` (recursively) from rumps' registry.
+
+    rumps (0.4.0) records EVERY ``MenuItem`` it builds — even ``callback=None``
+    — in the class-level dict ``NSApp._ns_to_py_and_callback`` and never removes
+    it: ``Menu.clear()`` only detaches the NSMenuItems. That dict therefore kept
+    every item each ``rebuild_menu`` discarded alive for the life of the
+    process, with its NSMenu submenu, font and callback closure — 2.4M
+    NSMenuItems / ~3.8 GB after 10 days. Call this on the outgoing menu right
+    before clearing it. Entries outside ``menu`` are left alone. Import-safe.
+    """
+    if registry is None:
+        return
+    for item in list(menu.values()):
+        ns_item = getattr(item, "_menuitem", None)
+        if ns_item is not None:
+            registry.pop(ns_item, None)
+        if hasattr(item, "values"):  # a MenuItem is itself a Menu (submenu)
+            _release_menu_items(item, registry)
+
+
 def _maybe_rebuild_on_dirty(app) -> bool:
     """Rebuild the menu only when the rendered-state signature actually changed.
 
@@ -2843,6 +2875,9 @@ def run(switcher) -> int:
             # accounts (e.g. two unused accounts both "5h:  0%"). rumps keys
             # menu items by title and silently drops a duplicate-titled item, so
             # those rows are added with explicit unique keys via `self.menu[k]=`.
+            # Unregister the outgoing items first: rumps' clear() leaves them in
+            # its callback registry, leaking every rebuild's items forever.
+            _release_menu_items(self.menu, _rumps_callback_registry(rumps))
             self.menu.clear()
 
             # Auto-swap status header at the very top. Line 0 ("Auto-swap:
