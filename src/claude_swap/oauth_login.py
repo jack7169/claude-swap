@@ -3,8 +3,9 @@
 Pure helpers (PKCE, authorize URL, callback parsing, token-exchange request,
 response->credentials) are unit-tested; the impure orchestration (browser,
 loopback server, network exchange) is dependency-injected so the test suite
-never opens a browser, binds a port, or hits the network. No-op concerns: this
-module is import-safe without rumps.
+never opens a browser or hits the network (only the LoopbackServer tests bind
+an ephemeral 127.0.0.1 port). No-op concerns: this module is import-safe
+without rumps.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import urllib.request
 from collections.abc import Callable
 from urllib.parse import urlsplit
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode
 
 from claude_swap.exceptions import ClaudeSwitchError
@@ -302,6 +303,12 @@ def _is_callback_path(path: str) -> bool:
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
+    # Browsers open speculative preconnect sockets and may leave one connected
+    # but silent for minutes. Bound how long a handler waits for a request line
+    # so such a connection's thread exits instead of lingering until the browser
+    # hangs up (handle_one_request treats the timeout as a closed connection).
+    timeout = 10
+
     def do_GET(self):  # noqa: N802 (http.server API)
         # Ignore anything that isn't the real callback so a stray request can't
         # latch the one-shot collector and drop the genuine redirect.
@@ -322,7 +329,21 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         pass
 
 
-class _V6HTTPServer(HTTPServer):
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    """One daemon thread per connection, never joined on close.
+
+    MUST stay threaded: with a single-threaded ``HTTPServer`` one idle browser
+    preconnect socket parks the serve thread in ``readline()``, so a callback
+    queued behind it is never served and ``shutdown()`` (which waits for
+    ``serve_forever`` to exit) never returns — ``run_login_flow`` then never
+    gets past its ``finally`` and the exchanged tokens are never saved.
+    """
+
+    daemon_threads = True
+    block_on_close = False
+
+
+class _V6HTTPServer(_LoopbackHTTPServer):
     address_family = socket.AF_INET6
 
 
@@ -334,15 +355,16 @@ class LoopbackServer:
     IPv6). The redirect host must be ``localhost`` for Anthropic's OAuth client
     to accept it; dual-binding removes the IPv6-vs-IPv4 reachability gap that
     would otherwise tempt a switch to a literal ``127.0.0.1`` (which the client
-    rejects). Thin glue around http.server; not unit-tested (the suite never
-    binds a port).
+    rejects). Connections are handled on their own threads (see
+    ``_LoopbackHTTPServer``) so a browser's idle preconnect can never block the
+    real callback or ``shutdown()``.
     """
 
     def __init__(self) -> None:
         self.collector = CallbackCollector()
-        self._servers: list[HTTPServer] = []
+        self._servers: list[ThreadingHTTPServer] = []
         # IPv4 first, on an ephemeral port we then reuse for IPv6.
-        v4 = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+        v4 = _LoopbackHTTPServer(("127.0.0.1", 0), _CallbackHandler)
         v4.collector = self.collector  # type: ignore[attr-defined]
         self._port = v4.server_address[1]
         self._servers.append(v4)

@@ -1632,25 +1632,44 @@ def _rumps_callback_registry(rumps_mod) -> dict | None:
     return registry if isinstance(registry, dict) else None
 
 
-def _release_menu_items(menu, registry: dict | None) -> None:
-    """Unregister every item under ``menu`` (recursively) from rumps' registry.
-
-    rumps (0.4.0) records EVERY ``MenuItem`` it builds — even ``callback=None``
-    — in the class-level dict ``NSApp._ns_to_py_and_callback`` and never removes
-    it: ``Menu.clear()`` only detaches the NSMenuItems. That dict therefore kept
-    every item each ``rebuild_menu`` discarded alive for the life of the
-    process, with its NSMenu submenu, font and callback closure — 2.4M
-    NSMenuItems / ~3.8 GB after 10 days. Call this on the outgoing menu right
-    before clearing it. Entries outside ``menu`` are left alone. Import-safe.
-    """
-    if registry is None:
-        return
+def _menu_item_handles(menu) -> list:
+    """Every NSMenuItem handle under ``menu``, recursing into submenus."""
+    handles = []
     for item in list(menu.values()):
         ns_item = getattr(item, "_menuitem", None)
         if ns_item is not None:
-            registry.pop(ns_item, None)
+            handles.append(ns_item)
         if hasattr(item, "values"):  # a MenuItem is itself a Menu (submenu)
-            _release_menu_items(item, registry)
+            handles.extend(_menu_item_handles(item))
+    return handles
+
+
+def _retire_menu_items(menu, registry: dict | None, retired: list) -> list:
+    """Unregister the PREVIOUS rebuild's items; return ``menu``'s to retire next.
+
+    rumps (0.4.0) records EVERY ``MenuItem`` it builds — even ``callback=None``
+    — in the class-level dict ``NSApp._ns_to_py_and_callback`` and never removes
+    it: ``Menu.clear()`` only detaches the NSMenuItems. Never unregistering
+    leaked every discarded item with its submenu, font and closure for the life
+    of the process (2.4M NSMenuItems / ~3.8 GB after 10 days).
+
+    But unregistering the outgoing items IMMEDIATELY drops clicks: AppKit sends
+    ``menuDidClose:`` BEFORE it dispatches the clicked item's action, and
+    ``menuDidClose_`` flushes the deferred rebuild — so the clicked item is
+    discarded first, then rumps' ``callback_`` looks it up (unguarded), raises
+    KeyError and the click silently does nothing ("first click on Sign in with
+    browser does nothing, second works"). So each rebuild keeps exactly ONE
+    discarded generation registered (in-flight clicks still dispatch) and
+    releases the one before it: the registry stays bounded at two menus.
+
+    Call on the outgoing menu right before clearing it, passing the list this
+    returned last time. Entries outside ``menu`` are left alone. Import-safe.
+    """
+    if registry is None:
+        return []
+    for ns_item in retired:
+        registry.pop(ns_item, None)
+    return _menu_item_handles(menu)
 
 
 def _maybe_rebuild_on_dirty(app) -> bool:
@@ -2548,6 +2567,10 @@ def run(switcher) -> int:
             self._menu_sig = None  # signature of the last rendered menu (3.3)
             self._countdown_item = None  # live "Next check:" header item, if any
             self._account_rows = []  # [(num, label_item, [detail_items], reauth_item)]
+            # NSMenuItem handles discarded by the last rebuild, still registered
+            # with rumps so a click AppKit dispatches after menuDidClose: (which
+            # flushed that rebuild) lands. Released on the next rebuild.
+            self._retired_menu_items = []
             self._menu_open = False  # set by the NSMenu delegate; gates rebuilds
             self.state = MenuBarState.load(state_path)
             self._snapshot_at = 0.0
@@ -2875,9 +2898,13 @@ def run(switcher) -> int:
             # accounts (e.g. two unused accounts both "5h:  0%"). rumps keys
             # menu items by title and silently drops a duplicate-titled item, so
             # those rows are added with explicit unique keys via `self.menu[k]=`.
-            # Unregister the outgoing items first: rumps' clear() leaves them in
-            # its callback registry, leaking every rebuild's items forever.
-            _release_menu_items(self.menu, _rumps_callback_registry(rumps))
+            # Retire the outgoing items first: rumps' clear() leaves them in its
+            # callback registry (a leak if never released), but the item the
+            # user just clicked may still be awaiting dispatch, so release
+            # them one rebuild late (see _retire_menu_items).
+            self._retired_menu_items = _retire_menu_items(
+                self.menu, _rumps_callback_registry(rumps), self._retired_menu_items
+            )
             self.menu.clear()
 
             # Auto-swap status header at the very top. Line 0 ("Auto-swap:

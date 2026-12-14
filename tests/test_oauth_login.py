@@ -307,3 +307,54 @@ def test_exchange_code_wraps_http_error_in_login_error(monkeypatch):
         oauth_login.exchange_code(
             code="c", verifier="v", redirect_uri="http://localhost:1/callback", state="s",
         )
+
+
+# --- LoopbackServer vs. browser preconnect sockets ----------------------------
+# Chrome opens speculative "preconnect" sockets to the redirect host and may
+# leave one connected-but-silent for minutes. Measured live (2026-12-14): Chrome
+# held [::1]:55975 -> the sign-in server's [::1]:55970 open and idle. On a
+# single-threaded http.server that wedges the serve thread inside readline(), so
+# (a) a callback arriving behind it is never served, and (b) shutdown() — which
+# waits for serve_forever to exit — never returns. run_login_flow calls
+# shutdown() in its finally BEFORE returning, so the already-exchanged tokens
+# were never saved: no log, no banner, no menu update ("callback page worked,
+# app did nothing") until Chrome happened to drop the socket. These bind a real
+# ephemeral 127.0.0.1 port; an idle client socket is the whole point.
+
+import socket as _socket
+import urllib.request as _urlreq
+
+
+def _idle_client(port: int) -> _socket.socket:
+    """A connected client that never sends a byte (what a preconnect looks like)."""
+    s = _socket.create_connection(("127.0.0.1", port), timeout=5)
+    # Let the server accept it before the test proceeds, as a preconnect would
+    # have been accepted long before the real redirect arrives.
+    threading.Event().wait(0.2)
+    return s
+
+
+def test_callback_is_served_while_a_preconnect_sits_idle():
+    srv = oauth_login.LoopbackServer()
+    idle = _idle_client(srv.port)
+    try:
+        url = f"http://127.0.0.1:{srv.port}/callback?code=c1&state=s1"
+        with _urlreq.urlopen(url, timeout=3) as resp:
+            assert resp.status == 200
+        assert srv.wait(1) == "/callback?code=c1&state=s1"
+    finally:
+        idle.close()
+        srv.shutdown()
+
+
+def test_shutdown_returns_while_a_preconnect_sits_idle():
+    srv = oauth_login.LoopbackServer()
+    idle = _idle_client(srv.port)
+    try:
+        done = threading.Event()
+        threading.Thread(
+            target=lambda: (srv.shutdown(), done.set()), daemon=True
+        ).start()
+        assert done.wait(3), "shutdown() is wedged behind an idle client socket"
+    finally:
+        idle.close()  # unwedges a buggy server so the test thread can exit

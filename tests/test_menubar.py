@@ -1599,51 +1599,93 @@ class _FakeSeparator:
         self._menuitem = ns
 
 
-class TestReleaseMenuItems:
-    def _menu_with_submenu(self, registry):
-        root = _FakeMenu()
-        for i in range(3):
-            item = _FakeMenu(ns=f"row-{i}")
-            registry[item._menuitem] = (item, None)
-            root[f"row-{i}"] = item
-        root["sep"] = _FakeSeparator("sep-ns")
-        settings = _FakeMenu(ns="settings")
-        registry["settings"] = (settings, None)
-        for j in range(2):
-            choice = _FakeMenu(ns=f"choice-{j}")
-            registry[choice._menuitem] = (choice, None)
-            settings[f"choice-{j}"] = choice
-        root["Settings"] = settings
-        return root
+def _rumps_dispatch(registry, ns_item):
+    """What rumps 0.4.0's NSApp.callback_ does when AppKit sends a menu action:
+    an UNGUARDED registry lookup, then the callback. A missing entry raises
+    KeyError into AppKit, which logs "Exception thrown while attempting to
+    perform a menu item's action" and drops the click."""
+    item, callback = registry[ns_item]
+    return callback(item)
 
-    def test_drops_every_item_under_the_menu_including_submenus(self):
-        registry = {}
-        root = self._menu_with_submenu(registry)
-        menubar._release_menu_items(root, registry)
-        assert registry == {}
+
+def _register_generation(root, registry, n, clicks, tag):
+    """Populate ``root`` the way rebuild_menu does: n rows, one submenu child."""
+    for i in range(n):
+        item = _FakeMenu(ns=object())
+        registry[item._menuitem] = (item, lambda _s, k=f"{tag}-{i}": clicks.append(k))
+        root[f"row-{i}"] = item
+    root["sep"] = _FakeSeparator(object())  # never registered by rumps
+    sub = _FakeMenu(ns=object())
+    registry[sub._menuitem] = (sub, None)
+    child = _FakeMenu(ns=object())
+    registry[child._menuitem] = (child, lambda _s, k=f"{tag}-child": clicks.append(k))
+    sub["child"] = child
+    root["Add account"] = sub
+
+
+def _rebuild(root, registry, retired, clicks, tag, n=3):
+    """One rebuild_menu cycle in production order: retire, clear, re-populate."""
+    retired = menubar._retire_menu_items(root, registry, retired)
+    root.clear()
+    _register_generation(root, registry, n, clicks, tag)
+    return retired
+
+
+class TestRetireMenuItems:
+    def test_click_on_item_discarded_by_latest_rebuild_still_dispatches(self):
+        # AppKit sends menuDidClose: BEFORE dispatching the clicked item's action,
+        # and menuDidClose_ flushes the deferred rebuild — so the clicked item is
+        # discarded first. It must still be registered when the action arrives.
+        registry, clicks = {}, []
+        root = _FakeMenu()
+        _register_generation(root, registry, 3, clicks, "gen1")
+        clicked_row = root["row-1"]._menuitem
+        clicked_child = root["Add account"]["child"]._menuitem
+
+        _rebuild(root, registry, [], clicks, "gen2")
+
+        _rumps_dispatch(registry, clicked_row)
+        _rumps_dispatch(registry, clicked_child)
+        assert clicks == ["gen1-1", "gen1-child"]
+
+    def test_retired_generation_is_released_on_the_following_rebuild(self):
+        registry, clicks = {}, []
+        root = _FakeMenu()
+        _register_generation(root, registry, 3, clicks, "gen1")
+        gen1 = [root["row-0"]._menuitem, root["Add account"]["child"]._menuitem]
+
+        retired = _rebuild(root, registry, [], clicks, "gen2")
+        _rebuild(root, registry, retired, clicks, "gen3")
+
+        for ns_item in gen1:
+            assert ns_item not in registry
+
+    def test_registry_stays_bounded_across_rebuilds(self):
+        # The original leak: rumps' clear() never unregisters, so without
+        # retirement the registry grows by a full menu every rebuild.
+        registry, clicks = {}, []
+        root = _FakeMenu()
+        _register_generation(root, registry, 5, clicks, "gen0")
+        retired = []
+        for g in range(50):
+            retired = _rebuild(root, registry, retired, clicks, f"gen{g}", n=5)
+        # 7 registered items per generation (5 rows + submenu + child):
+        # the live menu plus the one retired generation, never more.
+        assert len(registry) == 14
 
     def test_leaves_entries_outside_the_menu_alone(self):
-        registry = {"elsewhere": (object(), None)}
-        root = self._menu_with_submenu(registry)
-        menubar._release_menu_items(root, registry)
-        assert list(registry) == ["elsewhere"]
-
-    def test_registry_stays_flat_across_rebuilds(self):
-        # The leak itself: N rebuilds must not grow the registry.
-        registry = {}
+        registry, clicks = {"elsewhere": (object(), None)}, []
         root = _FakeMenu()
-        for _ in range(50):
-            menubar._release_menu_items(root, registry)
-            root.clear()
-            for i in range(5):
-                item = _FakeMenu(ns=object())
-                registry[item._menuitem] = (item, None)
-                root[f"row-{i}"] = item
-        assert len(registry) == 5
+        _register_generation(root, registry, 2, clicks, "gen1")
+        retired = _rebuild(root, registry, [], clicks, "gen2")
+        _rebuild(root, registry, retired, clicks, "gen3")
+        assert "elsewhere" in registry
 
     def test_missing_registry_is_a_no_op(self):
         # A future rumps without the private dict must never break the menu.
-        menubar._release_menu_items(self._menu_with_submenu({}), None)
+        root = _FakeMenu()
+        _register_generation(root, {}, 2, [], "gen1")
+        assert menubar._retire_menu_items(root, None, ["stale"]) == []
 
 
 class TestRumpsCallbackRegistry:
@@ -1660,16 +1702,17 @@ class TestRumpsCallbackRegistry:
         assert menubar._rumps_callback_registry(types.ModuleType("rumps")) is None
 
 
-def test_rebuild_menu_releases_items_before_clearing():
+def test_rebuild_menu_retires_items_before_clearing():
     # rebuild_menu is rumps glue (never executed in CI), so guard the call
-    # order structurally: release must run before self.menu.clear().
+    # order structurally: retirement must run before self.menu.clear(), while
+    # the outgoing items are still reachable through self.menu.
     fn = _find_function(_menubar_source_tree(), "rebuild_menu")
     release_lines = [
         n.lineno
         for n in _ast.walk(fn)
         if isinstance(n, _ast.Call)
         and isinstance(n.func, _ast.Name)
-        and n.func.id == "_release_menu_items"
+        and n.func.id == "_retire_menu_items"
     ]
     clear_lines = [
         n.lineno
@@ -1678,6 +1721,6 @@ def test_rebuild_menu_releases_items_before_clearing():
         and isinstance(n.func, _ast.Attribute)
         and n.func.attr == "clear"
     ]
-    assert release_lines, "rebuild_menu never releases rumps' callback registry"
+    assert release_lines, "rebuild_menu never retires rumps' callback registry"
     assert clear_lines
     assert min(release_lines) < min(clear_lines)
