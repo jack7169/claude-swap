@@ -25,7 +25,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap import oauth
+from claude_swap import oauth, session_owner
 from claude_swap.cache import read_cache, write_cache
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -3321,6 +3321,27 @@ class ClaudeAccountSwitcher:
         except Exception:
             self._logger.debug("swap notifier failed", exc_info=True)
 
+    def _sync_live_session_owners(self, oauth_account: dict | None) -> None:
+        """Best-effort: re-point still-running session transcripts at the newly
+        active credential.
+
+        Runs after a committed switch. A session that is already running was
+        started under the previous account, so its transcript still names that
+        account; the live sessions are re-pointed at the account that is now
+        signed in. This never raises — it runs after the switch has already
+        committed, and a failure here must not undo or mask it.
+        """
+        try:
+            session_owner.sync_live_session_owners(
+                account_uuid=(oauth_account or {}).get("accountUuid"),
+                organization_uuid=(oauth_account or {}).get("organizationUuid"),
+            )
+        except Exception:
+            self._logger.warning(
+                "could not re-point live session transcripts at the active credential",
+                exc_info=True,
+            )
+
     def _perform_switch(self, target_account: str, emit_output: bool = True) -> dict:
         """Switch accounts, then notify once the lock has been released.
 
@@ -3494,6 +3515,10 @@ class ClaudeAccountSwitcher:
                             )
                     raise
 
+                # Re-point any still-running session transcripts at the account
+                # that is now active so those sessions keep working.
+                self._sync_live_session_owners(target_oauth)
+
                 # Capture where the active credential write landed while still
                 # under the lock, so the followup hint reflects this switch and
                 # not a concurrent one that clobbers the shared field afterwards.
@@ -3658,6 +3683,11 @@ class ClaudeAccountSwitcher:
                             f"Manual recovery may be needed."
                         )
                 raise
+
+            # Re-point any still-running session transcripts at the account that
+            # is now active so those sessions keep working. Runs inside the
+            # switch lock so a concurrent switch can't interleave with it.
+            self._sync_live_session_owners(oauth_section)
 
         # Lock released. Safe to do network I/O and let persist callbacks
         # re-acquire the lock from inside list_accounts(). All of this is display
